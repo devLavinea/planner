@@ -56,6 +56,14 @@ service cloud.firestore {
       allow delete: if ownsUserId() || ownsLegacyOwnerUid();
     }
 
+    // Categorias privadas por usuário e conta.
+    match /categorias/{categoryId} {
+      allow get, list: if signedIn() && resource.data.userId == request.auth.uid;
+      allow create: if createsForCurrentUser();
+      allow update: if ownsUserId() && request.resource.data.userId == request.auth.uid;
+      allow delete: if ownsUserId();
+    }
+
     // Anotações, se armazenadas nesta coleção, também ficam privadas.
     match /anotacoes/{noteId} {
       allow get: if ownsUserId() || ownsLegacyOwnerUid();

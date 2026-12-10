@@ -1,6 +1,6 @@
 
 import { initializeApp, getApp, getApps } from "firebase/app";
-import { getFirestore } from "firebase/firestore";
+import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager } from "firebase/firestore";
 import {
   getAuth,
   GoogleAuthProvider,
@@ -69,7 +69,12 @@ const app = getApps().length
   : initializeApp(firebaseConfig);
 
 // Firestore
-export const db = getFirestore(app);
+// Cache persistente: permite ler dados já sincronizados e enfileirar alterações offline.
+export const db = initializeFirestore(app, {
+  localCache: persistentLocalCache({
+    tabManager: persistentMultipleTabManager(),
+  }),
+});
 
 // Authentication
 export const auth = getAuth(app);

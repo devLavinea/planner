@@ -1,6 +1,6 @@
 import plannerLogo from './assets/planner-logo.png';
 import { useEffect, useState } from 'react';
-import { collection, doc, getDoc, getDocs, onSnapshot, query, where, setDoc, updateDoc, deleteDoc } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, onSnapshot, query, where, setDoc, updateDoc, deleteDoc, writeBatch, deleteField } from 'firebase/firestore';
 import { onAuthStateChanged, signInWithPopup, signInWithEmailAndPassword, createUserWithEmailAndPassword, updateProfile, updatePassword, reauthenticateWithCredential, EmailAuthProvider, sendPasswordResetEmail, signOut, type User } from 'firebase/auth';
 import { auth, db, googleProvider, prepareLocalAuthPersistence } from './firebase';
 import type { FormEvent, CSSProperties } from 'react';
@@ -62,6 +62,7 @@ export default function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [importantDates, setImportantDates] = useState<ImportantDate[]>([]);
   const [section, setSection] = useState<'Visão geral' | 'Anotações' | 'Configurações'>('Visão geral');
+  const [categoriesLoaded, setCategoriesLoaded] = useState(false);
   const [professionalCategories, setProfessionalCategories] = useState<TaskCategory[]>(defaultProfessionalCategories);
   const [personalCategories, setPersonalCategories] = useState<TaskCategory[]>(['Pessoal','Trabalho','Estudos','Saúde','Financeiro','Outro'].map(name => ({ name, subcategories: [] })));
   const [professionalDateCategories, setProfessionalDateCategories] = useState<string[]>(['Reuniões', 'Eventos escolares', 'Prazos', 'Formações', 'Feriados', 'Outros']);
@@ -73,7 +74,9 @@ export default function App() {
   const [categoryColorDraft, setCategoryColorDraft] = useState('');
   const [categoryColors, setCategoryColors] = useState<Record<string, string>>(() => { try { return JSON.parse(localStorage.getItem('planner-category-colors-v1') || '{}'); } catch { return {}; } });
   const [taskCategorySelection, setTaskCategorySelection] = useState('Solicitação da gestão');
-  const [modal, setModal] = useState<'task' | 'date' | null>(null);
+  const [modal, setModal] = useState<'task' | 'date' | 'delete-task' | null>(null);
+  const [deleteTaskTarget, setDeleteTaskTarget] = useState<Task | null>(null);
+  const [removeTaskRepetition, setRemoveTaskRepetition] = useState(false);
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [editingImportantDateId, setEditingImportantDateId] = useState<string | null>(null);
   const [importantDateDraftDate, setImportantDateDraftDate] = useState(dateKey(today));
@@ -381,6 +384,59 @@ export default function App() {
     return () => { active = false; cleanup?.(); };
   }, [authUser?.uid]);
 
+  // Categorias persistidas em documentos próprios no Firestore por usuário,
+  // conta, planner e tipo. O snapshot também mantém vários dispositivos sincronizados.
+  useEffect(() => {
+    if (!authUser || !account?.id || !firebaseReady) return;
+    setCategoriesLoaded(false);
+    const stops: Array<() => void> = [];
+    const configs = [
+      { planner: 'Profissional' as PlannerType, type: 'Tarefas' as const, key: 'profissional_tarefas' },
+      { planner: 'Pessoal' as PlannerType, type: 'Tarefas' as const, key: 'pessoal_tarefas' },
+      { planner: 'Profissional' as PlannerType, type: 'Datas importantes' as const, key: 'profissional_datas' },
+      { planner: 'Pessoal' as PlannerType, type: 'Datas importantes' as const, key: 'pessoal_datas' },
+    ];
+    let loadedCount = 0;
+    configs.forEach(config => {
+      const id = `${authUser.uid}_${account.id}_${config.key}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const ref = doc(db, 'categorias', id);
+      stops.push(onSnapshot(ref, snapshot => {
+        if (snapshot.exists()) {
+          const data = snapshot.data();
+          if (config.type === 'Tarefas') {
+            const value = Array.isArray(data.items) ? data.items as TaskCategory[] : [];
+            if (config.planner === 'Profissional') setProfessionalCategories(value);
+            else setPersonalCategories(value);
+          } else {
+            const value = Array.isArray(data.items) ? data.items as string[] : [];
+            if (config.planner === 'Profissional') setProfessionalDateCategories(value);
+            else setPersonalDateCategories(value);
+          }
+        } else {
+          const defaults = config.type === 'Tarefas'
+            ? (config.planner === 'Profissional' ? defaultProfessionalCategories : ['Pessoal','Trabalho','Estudos','Saúde','Financeiro','Outro'].map(name => ({ name, subcategories: [] })))
+            : (config.planner === 'Profissional' ? ['Reuniões', 'Eventos escolares', 'Prazos', 'Formações', 'Feriados', 'Outros'] : ['Aniversários', 'Família', 'Saúde', 'Comemorações', 'Compromissos', 'Outros']);
+          void setDoc(ref, { userId: authUser.uid, accountId: account.id, planner: config.planner, type: config.type, items: defaults, updatedAt: new Date().toISOString() });
+        }
+        loadedCount += 1;
+        if (loadedCount === configs.length) setCategoriesLoaded(true);
+      }, error => setFirebaseError(`Categorias: ${error.message}`)));
+    });
+    return () => stops.forEach(stop => stop());
+  }, [authUser?.uid, account?.id, firebaseReady]);
+
+  useEffect(() => {
+    if (!authUser || !account?.id || !firebaseReady || !categoriesLoaded) return;
+    const save = (key: string, planner: PlannerType, type: 'Tarefas' | 'Datas importantes', items: unknown) => {
+      const id = `${authUser.uid}_${account.id}_${key}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+      void setDoc(doc(db, 'categorias', id), { userId: authUser.uid, accountId: account.id, planner, type, items, updatedAt: new Date().toISOString() });
+    };
+    save('profissional_tarefas', 'Profissional', 'Tarefas', professionalCategories);
+    save('pessoal_tarefas', 'Pessoal', 'Tarefas', personalCategories);
+    save('profissional_datas', 'Profissional', 'Datas importantes', professionalDateCategories);
+    save('pessoal_datas', 'Pessoal', 'Datas importantes', personalDateCategories);
+  }, [authUser?.uid, account?.id, firebaseReady, categoriesLoaded, professionalCategories, personalCategories, professionalDateCategories, personalDateCategories]);
+
   const plannerTasks = tasks.filter(task => task.accountId === account.id && task.planner === activePlanner);
   const storedPlannerDates = importantDates.filter(item => item.accountId === account.id && item.planner === activePlanner);
   const displayStartYear = Math.min(today.getFullYear(), calendarMonth.getFullYear());
@@ -529,10 +585,28 @@ export default function App() {
       userId: authUser!.uid,
     };
     if (editingTaskId) {
-      await updateDoc(doc(db, 'tarefas', editingTaskId), { ...base, date: start, updatedAt: new Date().toISOString() });
-      setEditingTaskId(null);
-      setModal(null);
-      showNotice('Tarefa atualizada com sucesso.');
+      try {
+        const currentTask = tasks.find(task => task.id === editingTaskId);
+        if (removeTaskRepetition && currentTask?.seriesId) {
+          const matches = await getDocs(query(collection(db, 'tarefas'), where('userId', '==', authUser!.uid), where('seriesId', '==', currentTask.seriesId)));
+          const otherOccurrences = matches.docs.filter(item => item.id !== editingTaskId);
+          for (let offset = 0; offset < otherOccurrences.length; offset += 450) {
+            const batch = writeBatch(db);
+            otherOccurrences.slice(offset, offset + 450).forEach(item => batch.delete(item.ref));
+            await batch.commit();
+          }
+          await updateDoc(doc(db, 'tarefas', editingTaskId), { ...base, date: start, seriesId: deleteField(), updatedAt: new Date().toISOString() });
+          showNotice(`Repetição removida. Esta tarefa foi mantida e ${otherOccurrences.length} ocorrência(s) foram excluídas.`);
+        } else {
+          await updateDoc(doc(db, 'tarefas', editingTaskId), { ...base, date: start, updatedAt: new Date().toISOString() });
+          showNotice('Tarefa atualizada com sucesso.');
+        }
+        setEditingTaskId(null);
+        setRemoveTaskRepetition(false);
+        setModal(null);
+      } catch (error) {
+        showNotice(`Não foi possível salvar: ${error instanceof Error ? error.message : 'falha no Firebase'}`);
+      }
       return;
     }
     const newTasks: Task[] = [];
@@ -744,13 +818,37 @@ export default function App() {
     setRepeatUntil(task.date);
     setRecurring(false);
     setRepeatDays([]);
+    setRemoveTaskRepetition(false);
     setModal('task');
   }
 
-  async function deleteTask(task: Task) {
-    if (!window.confirm(`Excluir a tarefa "${task.title}"?`)) return;
-    try { await deleteDoc(doc(db, 'tarefas', task.id)); showNotice('Tarefa excluída.'); }
-    catch (error) { showNotice(`Erro ao excluir: ${error instanceof Error ? error.message : 'falha no Firebase'}`); }
+  function deleteTask(task: Task) {
+    setDeleteTaskTarget(task);
+    setModal('delete-task');
+  }
+
+  async function confirmDeleteTask(deleteWholeSeries: boolean) {
+    const task = deleteTaskTarget;
+    if (!task) return;
+    try {
+      if (deleteWholeSeries && task.seriesId) {
+        const matches = await getDocs(query(collection(db, 'tarefas'), where('userId', '==', authUser!.uid), where('seriesId', '==', task.seriesId)));
+        const docs = matches.docs;
+        for (let offset = 0; offset < docs.length; offset += 450) {
+          const batch = writeBatch(db);
+          docs.slice(offset, offset + 450).forEach(item => batch.delete(item.ref));
+          await batch.commit();
+        }
+        showNotice(`${docs.length} ocorrência(s) da tarefa excluídas.`);
+      } else {
+        await deleteDoc(doc(db, 'tarefas', task.id));
+        showNotice('Tarefa excluída.');
+      }
+      setDeleteTaskTarget(null);
+      setModal(null);
+    } catch (error) {
+      showNotice(`Erro ao excluir: ${error instanceof Error ? error.message : 'falha no Firebase'}`);
+    }
   }
 
   function editImportantDate(item: ImportantDate) {
@@ -770,14 +868,25 @@ export default function App() {
     const baseId = item.id.includes('_') ? item.id.slice(0, item.id.lastIndexOf('_')) : item.id;
     const original = storedPlannerDates.find(date => date.id === item.id) || storedPlannerDates.find(date => date.id === baseId) || item;
     const label = item.title;
-    if (!window.confirm(`Excluir a data importante "${label}"?${original.recurringForever ? ' Isso excluirá a repetição contínua.' : ''}`)) return;
+    const hasSeries = Boolean(original.seriesId);
+    const question = hasSeries
+      ? `Excluir "${label}"?\\n\\nOK: excluir TODAS as datas desta repetição.\\nCancelar: manter as ocorrências.`
+      : `Excluir a data importante "${label}"?${original.recurringForever ? ' Isso excluirá a repetição contínua.' : ''}`;
+    if (!window.confirm(question)) return;
     try {
-      if (original.recurringForever) {
-        await deleteDoc(doc(db, 'datas_importantes', original.id));
+      if (hasSeries && original.seriesId) {
+        const matches = await getDocs(query(collection(db, 'datas_importantes'), where('userId', '==', authUser!.uid), where('seriesId', '==', original.seriesId)));
+        const docs = matches.docs;
+        for (let offset = 0; offset < docs.length; offset += 450) {
+          const batch = writeBatch(db);
+          docs.slice(offset, offset + 450).forEach(entry => batch.delete(entry.ref));
+          await batch.commit();
+        }
+        showNotice(`${docs.length} ocorrência(s) da data excluídas.`);
       } else {
         await deleteDoc(doc(db, 'datas_importantes', original.id));
+        showNotice('Data importante excluída.');
       }
-      showNotice('Data importante excluída.');
     } catch (error) {
       showNotice(`Erro ao excluir: ${error instanceof Error ? error.message : 'falha no Firebase'}`);
     }
@@ -995,10 +1104,13 @@ export default function App() {
 
     {modal === 'task' && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setModal(null); }}><form className="task-modal" onSubmit={addTask}><div className="modal-top"><div><span className="eyebrow">ORGANIZE SEU DIA</span><h2>{editingTaskId ? 'Editar tarefa' : 'Nova tarefa'}</h2></div><button type="button" className="close-modal" onClick={() => { setModal(null); setEditingTaskId(null); }}>×</button></div><label>Título da tarefa<input name="title" defaultValue={editingTaskId ? tasks.find(task => task.id === editingTaskId)?.title : ''} placeholder="Ex.: Reunião de planejamento" required autoFocus/></label><div className="form-two"><label>Data de início<input name="date" type="date" value={taskStartDate} onChange={event => { setTaskStartDate(event.target.value); if (repeatUntil < event.target.value) setRepeatUntil(event.target.value); }} required/></label><label>Horário<input name="time" type="time" defaultValue={editingTaskId ? tasks.find(task => task.id === editingTaskId)?.time : ''}/></label></div><div className="form-two"><label>Categoria<select name="category" value={taskCategorySelection} onChange={event => setTaskCategorySelection(event.target.value)}>{currentCategories.map(item => item.name).map(item => <option key={item}>{item}</option>)}</select></label><label>Prioridade<select name="priority" defaultValue={editingTaskId ? tasks.find(task => task.id === editingTaskId)?.priority : 'Média'}><option>Baixa</option><option selected>Média</option><option>Alta</option></select></label></div>
       {(currentCategories.find(item => item.name === taskCategorySelection)?.subcategories.length || 0) > 0 && <div className="form-two"><label>Subcategoria<select name="subcategory" defaultValue={editingTaskId ? tasks.find(task => task.id === editingTaskId)?.subcategory || '' : ''}><option value="">Nenhum</option>{(currentCategories.find(item => item.name === taskCategorySelection)?.subcategories || []).map(item => <option key={item}>{item}</option>)}</select></label><label>Detalhe adicional<input name="professor" defaultValue={editingTaskId ? tasks.find(task => task.id === editingTaskId)?.professor || '' : ''} placeholder="Opcional"/></label></div>}
+      {editingTaskId && tasks.find(task => task.id === editingTaskId)?.seriesId && <div className="recurrence-box"><label className="recurrence-toggle"><input type="checkbox" checked={removeTaskRepetition} onChange={event => setRemoveTaskRepetition(event.target.checked)}/> <span><b>Remover repetição</b><small>Manter somente esta tarefa e excluir as demais ocorrências da sequência.</small></span></label></div>}
       <label>Anotações<textarea className="task-notes-input" name="note" defaultValue={editingTaskId ? tasks.find(task => task.id === editingTaskId)?.note : ''} placeholder="Detalhes adicionais (opcional)" rows={6}/></label>
       {!editingTaskId && <div className="recurrence-box"><label className="recurrence-toggle"><input type="checkbox" checked={recurring} onChange={event => { setRecurring(event.target.checked); setRepeatDays([]); }}/> <span><b>Repetir esta tarefa</b><small>Configurar uma tarefa recorrente semanalmente</small></span></label>
         {recurring && <div className="recurrence-options"><label>Frequência<select value={repeatType} onChange={event => setRepeatType(event.target.value as 'weekly' | 'monthly' | 'yearly')}><option value="weekly">Semanalmente</option><option value="monthly">Mensalmente</option><option value="yearly">Anualmente</option></select></label>{repeatType === 'weekly' && <><span className="field-caption">Repetir toda semana nos dias:</span><div className="weekday-picker">{weekdays.map((day, index) => <button type="button" key={day} className={repeatDays.includes(index) ? 'day-selected' : ''} onClick={() => toggleRepeatDay(index)}>{day}</button>)}</div></>}{repeatType === 'monthly' && <small className="recurrence-hint">A tarefa será repetida todo dia {Number(taskStartDate.slice(8, 10))} de cada mês.</small>}{repeatType === 'yearly' && <small className="recurrence-hint">A tarefa será repetida todo dia {Number(taskStartDate.slice(8, 10))} de {new Date(`${taskStartDate}T12:00:00`).toLocaleDateString('pt-BR', { month: 'long' })}, todos os anos.</small>}<label>Repetir até<input name="until" type="date" min={taskStartDate} value={repeatUntil} onChange={event => setRepeatUntil(event.target.value)}/></label><small className="recurrence-hint">{repeatType === 'weekly' ? 'Serão criadas tarefas nos dias da semana selecionados.' : repeatType === 'monthly' ? 'Serão criadas tarefas no mesmo dia de cada mês, até a data final.' : 'Serão criadas tarefas na mesma data, todos os anos, até a data final.'}</small></div>}
       </div>}<div className="modal-actions"><button type="button" className="cancel-button" onClick={() => { setModal(null); setEditingTaskId(null); }}>Cancelar</button><button className="primary-button" type="submit">{editingTaskId ? 'Salvar alterações' : 'Salvar tarefa'}</button></div></form></div>}
+
+    {modal === 'delete-task' && deleteTaskTarget && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) { setModal(null); setDeleteTaskTarget(null); } }}><div className="task-modal delete-confirm-modal"><div className="modal-top"><div><span className="eyebrow">EXCLUIR TAREFA</span><h2>Como deseja excluir?</h2></div><button type="button" className="close-modal" onClick={() => { setModal(null); setDeleteTaskTarget(null); }}>×</button></div><p>O que deseja fazer com <b>“{deleteTaskTarget.title}”</b>?</p><div className="delete-choice-list"><button type="button" className="delete-choice" onClick={() => confirmDeleteTask(false)}><b>Excluir somente esta tarefa</b><small>As outras ocorrências da repetição serão mantidas.</small></button>{deleteTaskTarget.seriesId && <button type="button" className="delete-choice delete-choice-danger" onClick={() => confirmDeleteTask(true)}><b>Excluir todas as repetições</b><small>Apaga esta tarefa e todas as outras ocorrências da sequência.</small></button>}</div><div className="modal-actions"><button type="button" className="cancel-button" onClick={() => { setModal(null); setDeleteTaskTarget(null); }}>Cancelar</button></div></div></div>}
 
     {modal === 'date' && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setModal(null); }}><form className="task-modal" onSubmit={addImportantDate}><div className="modal-top"><div><span className="eyebrow">GUARDE A DATA</span><h2>{editingImportantDateId ? 'Editar data importante' : 'Nova data importante'}</h2></div><button type="button" className="close-modal" onClick={() => setModal(null)}>×</button></div><label>Nome da data<input name="title" defaultValue={editingImportantDateId ? storedPlannerDates.find(item => item.id === editingImportantDateId)?.title || '' : ''} placeholder="Ex.: Aniversário, reunião, evento..." required autoFocus/></label><div className="form-two"><label>Data<input name="date" type="date" value={importantDateDraftDate} onChange={event => { setImportantDateDraftDate(event.target.value); if (repeatUntil < event.target.value) setRepeatUntil(event.target.value); }} required/></label><label>Categoria<select name="category" defaultValue={editingImportantDateId ? storedPlannerDates.find(item => item.id === editingImportantDateId)?.category || currentDateCategories[0] || 'Outros' : currentDateCategories[0] || 'Outros'}>{currentDateCategories.map(category => <option key={category} value={category}>{category}</option>)}</select></label></div>{!editingImportantDateId && <div className="recurrence-box"><label className="recurrence-toggle"><input type="checkbox" checked={recurring} onChange={event => { setRecurring(event.target.checked); setRepeatDays([]); }}/> <span><b>Repetir esta data</b><small>Escolha a frequência da repetição</small></span></label>{recurring && <div className="recurrence-options"><label>Frequência<select value={repeatType} onChange={event => setRepeatType(event.target.value as 'weekly' | 'monthly' | 'yearly')}><option value="weekly">Semanalmente</option><option value="monthly">Mensalmente</option><option value="yearly">Anualmente</option></select></label>{repeatType === 'weekly' && <><span className="field-caption">Repetir toda semana nos dias:</span><div className="weekday-picker">{weekdays.map((day, index) => <button type="button" key={day} className={repeatDays.includes(index) ? 'day-selected' : ''} onClick={() => toggleRepeatDay(index)}>{day}</button>)}</div></>}{repeatType === 'monthly' && <small className="recurrence-hint">A data será repetida no mesmo dia de cada mês.</small>}{repeatType === 'yearly' && <small className="recurrence-hint">A data será repetida no mesmo dia e mês, todos os anos.</small>}<label className="recurrence-toggle"><input type="checkbox" checked={repeatForever} onChange={event => setRepeatForever(event.target.checked)}/> <span><b>Repetir sempre</b><small>Sem data final: a data continuará se repetindo enquanto você usar o Planner.</small></span></label>{!repeatForever && <label>Repetir até<input name="until" type="date" min={selectedDate} value={repeatUntil} onChange={event => setRepeatUntil(event.target.value)}/></label>}</div>}</div>}<label>Observações<textarea name="note" defaultValue={editingImportantDateId ? storedPlannerDates.find(item => item.id === editingImportantDateId)?.note || '' : ''} rows={3} placeholder="Detalhes adicionais (opcional)"/></label><div className="modal-actions"><button type="button" className="cancel-button" onClick={() => { setModal(null); setEditingImportantDateId(null); }}>Cancelar</button><button className="primary-button" type="submit">{editingImportantDateId ? 'Salvar alterações' : 'Salvar data'}</button></div></form></div>}
     {categoryDialog && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setCategoryDialog(null); }}><form className="task-modal category-dialog" onSubmit={saveCategoryDialog}><div className="modal-top"><div><span className="eyebrow">CONFIGURAÇÕES DO PLANNER</span><h2>{categoryDialog === 'category' ? 'Adicionar categoria' : 'Adicionar subcategoria'}</h2></div><button type="button" className="close-modal" onClick={() => setCategoryDialog(null)}>×</button></div><p className="category-dialog-description">{categoryDialog === 'category' ? `A categoria ficará disponível em ${configCategoryType.toLowerCase()} do Planner ${activePlanner.toLowerCase()}.` : `A subcategoria será adicionada em “${configCategory}”.`}</p><label>Nome<input value={categoryNameDraft} onChange={event => setCategoryNameDraft(event.target.value)} placeholder={categoryDialog === 'category' ? 'Digite o nome da categoria' : 'Digite o nome da subcategoria'} required autoFocus maxLength={45}/></label>{categoryDialog === 'category' && <label className="category-color-picker-label">Cor da categoria <span className="category-color-picker"><input aria-label="Selecionar cor da categoria" type="color" value={categoryColorDraft || (configCategoryType === 'Tarefas' ? '#2875d7' : '#ed941e')} onChange={event => setCategoryColorDraft(event.target.value)}/><span>{(categoryColorDraft || (configCategoryType === 'Tarefas' ? '#2875d7' : '#ed941e')).toUpperCase()}</span></span><small>Você pode manter a cor padrão ou escolher outra.</small></label>}<div className="modal-actions"><button type="button" className="cancel-button" onClick={() => setCategoryDialog(null)}>Cancelar</button><button className="primary-button" type="submit">Salvar</button></div></form></div>}
