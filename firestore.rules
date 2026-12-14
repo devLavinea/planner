@@ -58,15 +58,9 @@ service cloud.firestore {
 
     // Categorias privadas por usuário e conta.
     match /categorias/{categoryId} {
-      // Permite consultar um documento ainda inexistente para inicializá-lo.
-      allow get: if signedIn() && (
-        !exists(/databases/$(database)/documents/categorias/$(categoryId))
-        || resource.data.userId == request.auth.uid
-      );
-      allow list: if signedIn() && resource.data.userId == request.auth.uid;
+      allow get, list: if signedIn() && resource.data.userId == request.auth.uid;
       allow create: if createsForCurrentUser();
-      allow update: if ownsUserId()
-        && request.resource.data.userId == request.auth.uid;
+      allow update: if ownsUserId() && request.resource.data.userId == request.auth.uid;
       allow delete: if ownsUserId();
     }
 

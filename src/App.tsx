@@ -11,7 +11,13 @@ type PlannerType = 'Pessoal' | 'Profissional';
 type Task = { id: string; title: string; date: string; time: string; category: string; subcategory?: string; professor?: string; priority: Priority; done: boolean; note: string; planner: PlannerType; accountId: string; userId: string; seriesId?: string };
 type ImportantDate = { id: string; title: string; date: string; note: string; category: string; planner: PlannerType; accountId: string; userId: string; seriesId?: string; recurringForever?: boolean; repeatType?: 'weekly' | 'monthly' | 'yearly'; repeatDays?: number[] };
 type Account = { id: string; name: string; email: string; color: string; ownerUid?: string };
-type TaskCategory = { name: string; subcategories: string[] };
+type TaskCategory = { id?: string; name: string; subcategories: string[]; color?: string };
+
+function categoryDocumentId(userId: string, accountId: string, planner: PlannerType, categoryGroup: 'Tarefas' | 'Datas importantes', name: string) {
+  const slug = encodeURIComponent(name.trim().toLocaleLowerCase('pt-BR')).replace(/%/g, '_');
+  return `${userId}_${accountId}_${planner}_${categoryGroup}_${slug}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
 const defaultProfessionalCategories: TaskCategory[] = [
   { name: 'Solicitação da gestão', subcategories: [] },
   { name: 'Solicitação da coordenação', subcategories: [] },
@@ -384,60 +390,108 @@ export default function App() {
     return () => { active = false; cleanup?.(); };
   }, [authUser?.uid]);
 
-  // Categorias persistidas em documentos próprios no Firestore por usuário,
-  // conta, planner e tipo. O snapshot também mantém vários dispositivos sincronizados.
+  // Cada categoria é um documento independente no Firestore.
+  // O snapshot mantém os dois planners sincronizados entre dispositivos.
   useEffect(() => {
     if (!authUser || !account?.id || !firebaseReady) return;
     setCategoriesLoaded(false);
-    const stops: Array<() => void> = [];
-    const configs = [
-      { planner: 'Profissional' as PlannerType, type: 'Tarefas' as const, key: 'profissional_tarefas' },
-      { planner: 'Pessoal' as PlannerType, type: 'Tarefas' as const, key: 'pessoal_tarefas' },
-      { planner: 'Profissional' as PlannerType, type: 'Datas importantes' as const, key: 'profissional_datas' },
-      { planner: 'Pessoal' as PlannerType, type: 'Datas importantes' as const, key: 'pessoal_datas' },
-    ];
-    let loadedCount = 0;
-    configs.forEach(config => {
-      const id = `${authUser.uid}_${account.id}_${config.key}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-      const ref = doc(db, 'categorias', id);
-      stops.push(onSnapshot(ref, snapshot => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
-          if (config.type === 'Tarefas') {
-            const value = Array.isArray(data.items) ? data.items as TaskCategory[] : [];
-            if (config.planner === 'Profissional') setProfessionalCategories(value);
-            else setPersonalCategories(value);
-          } else {
-            const value = Array.isArray(data.items) ? data.items as string[] : [];
-            if (config.planner === 'Profissional') setProfessionalDateCategories(value);
-            else setPersonalDateCategories(value);
-          }
-        } else {
-          const defaults = config.type === 'Tarefas'
-            ? (config.planner === 'Profissional' ? defaultProfessionalCategories : ['Pessoal','Trabalho','Estudos','Saúde','Financeiro','Outro'].map(name => ({ name, subcategories: [] })))
-            : (config.planner === 'Profissional' ? ['Reuniões', 'Eventos escolares', 'Prazos', 'Formações', 'Feriados', 'Outros'] : ['Aniversários', 'Família', 'Saúde', 'Comemorações', 'Compromissos', 'Outros']);
-          void setDoc(ref, { userId: authUser.uid, accountId: account.id, planner: config.planner, type: config.type, items: defaults, updatedAt: new Date().toISOString() })
-            .catch(error => setFirebaseError(`Categorias: ${error instanceof Error ? error.message : String(error)}`));
-        }
-        loadedCount += 1;
-        if (loadedCount === configs.length) setCategoriesLoaded(true);
-      }, error => setFirebaseError(`Categorias: ${error.message}`)));
-    });
-    return () => stops.forEach(stop => stop());
-  }, [authUser?.uid, account?.id, firebaseReady]);
+    let seedStarted = false;
+    const migratedLegacy = new Set<string>();
+    const categoriesQuery = query(
+      collection(db, 'categorias'),
+      where('userId', '==', authUser.uid),
+      where('accountId', '==', account.id)
+    );
 
-  useEffect(() => {
-    if (!authUser || !account?.id || !firebaseReady || !categoriesLoaded) return;
-    const save = (key: string, planner: PlannerType, type: 'Tarefas' | 'Datas importantes', items: unknown) => {
-      const id = `${authUser.uid}_${account.id}_${key}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-      void setDoc(doc(db, 'categorias', id), { userId: authUser.uid, accountId: account.id, planner, type, items, updatedAt: new Date().toISOString() })
-        .catch(error => setFirebaseError(`Categorias: ${error instanceof Error ? error.message : String(error)}`));
-    };
-    save('profissional_tarefas', 'Profissional', 'Tarefas', professionalCategories);
-    save('pessoal_tarefas', 'Pessoal', 'Tarefas', personalCategories);
-    save('profissional_datas', 'Profissional', 'Datas importantes', professionalDateCategories);
-    save('pessoal_datas', 'Pessoal', 'Datas importantes', personalDateCategories);
-  }, [authUser?.uid, account?.id, firebaseReady, categoriesLoaded, professionalCategories, personalCategories, professionalDateCategories, personalDateCategories]);
+    const stop = onSnapshot(categoriesQuery, async snapshot => {
+      try {
+        const individualDocs = snapshot.docs.filter(item => typeof item.data().nome === 'string' || typeof item.data().name === 'string');
+        const legacyDocs = snapshot.docs.filter(item => Array.isArray(item.data().items) && !migratedLegacy.has(item.id));
+
+        if (snapshot.empty && !seedStarted) {
+          seedStarted = true;
+          const defaults = [
+            { planner: 'Profissional' as PlannerType, group: 'Tarefas' as const, items: defaultProfessionalCategories },
+            { planner: 'Pessoal' as PlannerType, group: 'Tarefas' as const, items: ['Pessoal','Trabalho','Estudos','Saúde','Financeiro','Outro'].map(name => ({ name, subcategories: [] })) },
+            { planner: 'Profissional' as PlannerType, group: 'Datas importantes' as const, items: ['Reuniões', 'Eventos escolares', 'Prazos', 'Formações', 'Feriados', 'Outros'] },
+            { planner: 'Pessoal' as PlannerType, group: 'Datas importantes' as const, items: ['Aniversários', 'Família', 'Saúde', 'Comemorações', 'Compromissos', 'Outros'] }
+          ];
+          const batch = writeBatch(db);
+          defaults.forEach(config => config.items.forEach((item: any) => {
+            const name = typeof item === 'string' ? item : item.name;
+            const subcategories = typeof item === 'string' ? [] : (item.subcategories || []);
+            const id = categoryDocumentId(authUser.uid, account.id, config.planner, config.group, name);
+            batch.set(doc(db, 'categorias', id), {
+              id, nome: name, cor: '#2875d7', tipo: config.planner,
+              categoriaTipo: config.group, temSubcategorias: subcategories.length > 0,
+              subcategorias: subcategories, userId: authUser.uid, accountId: account.id,
+              createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+            });
+          }));
+          await batch.commit();
+          setCategoriesLoaded(true);
+          return;
+        }
+
+        // Migra os documentos antigos que guardavam uma lista inteira em "items".
+        if (legacyDocs.length) {
+          const batch = writeBatch(db);
+          legacyDocs.forEach(legacy => {
+            migratedLegacy.add(legacy.id);
+            const data = legacy.data();
+            const planner = data.planner as PlannerType;
+            const group = data.type as 'Tarefas' | 'Datas importantes';
+            (data.items as any[]).forEach(item => {
+              const name = typeof item === 'string' ? item : item.name;
+              if (!name || !planner || !group) return;
+              const subcategories = typeof item === 'string' ? [] : (item.subcategories || []);
+              const id = categoryDocumentId(authUser.uid, account.id, planner, group, name);
+              batch.set(doc(db, 'categorias', id), {
+                id, nome: name, cor: '#2875d7', tipo: planner,
+                categoriaTipo: group, temSubcategorias: subcategories.length > 0,
+                subcategorias: subcategories, userId: authUser.uid, accountId: account.id,
+                createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+              }, { merge: true });
+            });
+          });
+          await batch.commit();
+        }
+
+        const records = individualDocs.map(item => ({ id: item.id, ...item.data() }));
+        const taskCategories = (planner: PlannerType): TaskCategory[] => records
+          .filter((item: any) => item.tipo === planner && item.categoriaTipo === 'Tarefas')
+          .map((item: any) => ({ id: item.id, name: item.nome || item.name, color: item.cor || '#2875d7', subcategories: Array.isArray(item.subcategorias) ? item.subcategorias : [] }))
+          .filter(item => !!item.name);
+        const dateCategories = (planner: PlannerType): string[] => records
+          .filter((item: any) => item.tipo === planner && item.categoriaTipo === 'Datas importantes')
+          .map((item: any) => item.nome || item.name)
+          .filter((name: any) => typeof name === 'string');
+
+        if (individualDocs.length) {
+          setProfessionalCategories(taskCategories('Profissional'));
+          setPersonalCategories(taskCategories('Pessoal'));
+          setProfessionalDateCategories(dateCategories('Profissional'));
+          setPersonalDateCategories(dateCategories('Pessoal'));
+          const colors: Record<string, string> = {};
+          records.forEach((item: any) => {
+            if (item.cor && item.nome && item.tipo && item.categoriaTipo) {
+              const key = categoryColorKey(item.tipo, item.categoriaTipo, item.nome);
+              colors[key] = item.cor;
+            }
+          });
+          setCategoryColors(old => ({ ...old, ...colors }));
+        }
+        setCategoriesLoaded(true);
+      } catch (error) {
+        setFirebaseError(`Categorias: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }, error => {
+      setFirebaseError(`Categorias: ${error.message}`);
+      setCategoriesLoaded(false);
+    });
+
+    return () => stop();
+  }, [authUser?.uid, account?.id, firebaseReady]);
 
   const plannerTasks = tasks.filter(task => task.accountId === account.id && task.planner === activePlanner);
   const storedPlannerDates = importantDates.filter(item => item.accountId === account.id && item.planner === activePlanner);
@@ -949,84 +1003,73 @@ export default function App() {
   async function saveCategoryDialog(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const name = categoryNameDraft.trim();
-    if (!name) return;
-
-    // Não fecha o formulário nem altera a tela antes de confirmar a gravação.
-    if (!authUser || !account?.id || !firebaseReady || !categoriesLoaded) {
-      showNotice('Aguarde a conexão com o Firebase antes de salvar.');
+    if (!name || !authUser || !account?.id || !firebaseReady || !categoriesLoaded) {
+      showNotice('Aguarde a conexão com o Firebase e tente novamente.');
       return;
     }
 
-    const categoryKey =
-      activePlanner === 'Profissional'
-        ? (configCategoryType === 'Tarefas' ? 'profissional_tarefas' : 'profissional_datas')
-        : (configCategoryType === 'Tarefas' ? 'pessoal_tarefas' : 'pessoal_datas');
-    const categoryDocId = `${authUser.uid}_${account.id}_${categoryKey}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const categoryRef = doc(db, 'categorias', categoryDocId);
+    const group = categoryDialog === 'subcategory' ? 'Tarefas' : configCategoryType;
+    const id = categoryDocumentId(authUser.uid, account.id, activePlanner, group, categoryDialog === 'subcategory' ? configCategory : name);
+    const ref = doc(db, 'categorias', id);
 
     try {
       if (categoryDialog === 'category') {
-        if (configCategoryType === 'Tarefas') {
-          if (currentCategories.some(item => item.name.toLowerCase() === name.toLowerCase())) {
-            showNotice('Essa categoria já existe.');
-            return;
-          }
-          const updated = [...currentCategories, { name, subcategories: [] }];
-          await setDoc(categoryRef, {
-            userId: authUser.uid,
-            accountId: account.id,
-            planner: activePlanner,
-            type: 'Tarefas',
-            items: updated,
-            updatedAt: new Date().toISOString()
-          }, { merge: true });
-          setCurrentCategories(updated);
-          if (categoryColorDraft) setCategoryColor(categoryColorKey(activePlanner, 'Tarefas', name), categoryColorDraft);
-        } else {
-          if (currentDateCategories.some(item => item.toLowerCase() === name.toLowerCase())) {
-            showNotice('Essa categoria já existe.');
-            return;
-          }
-          const updated = [...currentDateCategories, name];
-          await setDoc(categoryRef, {
-            userId: authUser.uid,
-            accountId: account.id,
-            planner: activePlanner,
-            type: 'Datas importantes',
-            items: updated,
-            updatedAt: new Date().toISOString()
-          }, { merge: true });
-          setCurrentDateCategories(updated);
-          if (categoryColorDraft) setCategoryColor(categoryColorKey(activePlanner, 'Datas importantes', name), categoryColorDraft);
+        const exists = group === 'Tarefas'
+          ? currentCategories.some(item => item.name.toLocaleLowerCase('pt-BR') === name.toLocaleLowerCase('pt-BR'))
+          : currentDateCategories.some(item => item.toLocaleLowerCase('pt-BR') === name.toLocaleLowerCase('pt-BR'));
+        if (exists) {
+          showNotice('Essa categoria já existe.');
+          return;
         }
-        setConfigCategory(name);
-      } else if (categoryDialog === 'subcategory' && configCategory) {
-        const updated = currentCategories.map(item =>
-          item.name === configCategory &&
-          !item.subcategories.some(sub => sub.toLowerCase() === name.toLowerCase())
-            ? { ...item, subcategories: [...item.subcategories, name] }
-            : item
-        );
-        await setDoc(categoryRef, {
+
+        const color = categoryColorDraft || (group === 'Tarefas' ? '#2875d7' : '#ed941e');
+        await setDoc(doc(db, 'categorias', categoryDocumentId(authUser.uid, account.id, activePlanner, group, name)), {
+          id: categoryDocumentId(authUser.uid, account.id, activePlanner, group, name),
+          nome: name,
+          cor: color,
+          tipo: activePlanner,
+          categoriaTipo: group,
+          temSubcategorias: false,
+          subcategorias: [],
           userId: authUser.uid,
           accountId: account.id,
-          planner: activePlanner,
-          type: 'Tarefas',
-          items: updated,
+          createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
-        }, { merge: true });
-        setCurrentCategories(updated);
+        });
+        if (group === 'Tarefas') setCurrentCategories(old => [...old, { id, name, color, subcategories: [] }]);
+        else setCurrentDateCategories(old => [...old, name]);
+        setCategoryColor(categoryColorKey(activePlanner, group, name), color);
+        setConfigCategory(name);
+      } else if (categoryDialog === 'subcategory' && configCategory) {
+        const category = currentCategories.find(item => item.name === configCategory);
+        if (!category) {
+          showNotice('Selecione uma categoria válida antes de adicionar a subcategoria.');
+          return;
+        }
+        if (category.subcategories.some(sub => sub.toLocaleLowerCase('pt-BR') === name.toLocaleLowerCase('pt-BR'))) {
+          showNotice('Essa subcategoria já existe.');
+          return;
+        }
+        const updatedSubcategories = [...category.subcategories, name];
+        await updateDoc(ref, {
+          subcategorias: updatedSubcategories,
+          temSubcategorias: true,
+          updatedAt: new Date().toISOString()
+        });
+        setCurrentCategories(old => old.map(item => item.name === configCategory
+          ? { ...item, subcategories: updatedSubcategories }
+          : item));
       }
 
       setFirebaseError('');
       setCategoryNameDraft('');
       setCategoryColorDraft('');
       setCategoryDialog(null);
-      showNotice('Categoria salva com sucesso!');
+      showNotice(categoryDialog === 'subcategory' ? 'Subcategoria salva com sucesso!' : 'Categoria salva com sucesso!');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setFirebaseError(`Não foi possível salvar a categoria: ${message}`);
-      showNotice('Não foi possível salvar. Verifique a conexão e as permissões do Firebase.');
+      showNotice(`Falha ao salvar: ${message}`);
     }
   }
 
@@ -1147,9 +1190,9 @@ export default function App() {
             </div>
             <div className="settings-category-toolbar"><div><b>{configCategoryType === 'Tarefas' ? 'Categorias das tarefas' : 'Categorias das datas importantes'}</b><span>{configCategoryType === 'Tarefas' ? 'Classifique atividades por assunto e use subcategorias quando precisar.' : 'Organize aniversários, datas comemorativas, feriados e eventos.'}</span></div><button type="button" className="primary-button" onClick={() => { setCategoryNameDraft(''); setCategoryColorDraft(''); setCategoryDialog('category'); }}>＋ Nova categoria</button></div>
             {configCategoryType === 'Tarefas' ? <div className="settings-category-layout">
-              <div className="settings-category-list">{currentCategories.map(category => <div className={`settings-category-row ${configCategory === category.name ? 'selected' : ''}`} key={category.name}><button type="button" onClick={() => setConfigCategory(category.name)}>{category.name}<small>{category.subcategories.length} subcategoria(s)</small></button><button type="button" aria-label={`Excluir ${category.name}`} onClick={() => { if (window.confirm(`Excluir a categoria "${category.name}"?`)) { setCurrentCategories(old => old.filter(c => c.name !== category.name)); if (configCategory === category.name) setConfigCategory(''); } }}>⌫</button></div>)}{currentCategories.length === 0 && <p className="settings-empty">Nenhuma categoria cadastrada.</p>}</div>
-              <div className="settings-subcategories"><h3>{configCategory || 'Selecione uma categoria'}</h3><p>As subcategorias ajudam a detalhar melhor cada tarefa.</p>{currentCategories.find(c => c.name === configCategory)?.subcategories.map(sub => <div className="settings-sub-row" key={sub}><span>{sub}</span><div className="category-color-control" title="Escolher cor da subcategoria"><input aria-label={`Cor da subcategoria ${sub}`} type="color" value={getCategoryColor(activePlanner, 'Tarefas', configCategory, sub) || '#2875d7'} onChange={event => setCategoryColor(categoryColorKey(activePlanner, 'Tarefas', configCategory, sub), event.target.value)}/><button type="button" onClick={() => setCategoryColor(categoryColorKey(activePlanner, 'Tarefas', configCategory, sub), '')}>Padrão</button></div><button type="button" onClick={() => setCurrentCategories(old => old.map(c => c.name === configCategory ? {...c, subcategories:c.subcategories.filter(x => x !== sub)} : c))}>Excluir</button></div>)}{configCategory && <button className="secondary-action" type="button" onClick={() => { setCategoryNameDraft(''); setCategoryDialog('subcategory'); }}>＋ Adicionar subcategoria</button>}</div>
-            </div> : <div className="settings-category-list settings-date-category-list">{currentDateCategories.map(category => <div className="settings-category-row" key={category}><button type="button" onClick={() => setConfigCategory(category)}>{category}<small>Categoria de data importante</small></button><button type="button" aria-label={`Excluir ${category}`} onClick={() => { if (window.confirm(`Excluir a categoria "${category}"?`)) setCurrentDateCategories(old => old.filter(item => item !== category)); }}>⌫</button></div>)}{currentDateCategories.length === 0 && <p className="settings-empty">Nenhuma categoria cadastrada.</p>}</div>}
+              <div className="settings-category-list">{currentCategories.map(category => <div className={`settings-category-row ${configCategory === category.name ? 'selected' : ''}`} key={category.name}><button type="button" onClick={() => setConfigCategory(category.name)}>{category.name}<small>{category.subcategories.length} subcategoria(s)</small></button><button type="button" aria-label={`Excluir ${category.name}`} onClick={async () => { if (!window.confirm(`Excluir a categoria "${category.name}"?`)) return; if (!authUser || !account?.id) return; try { await deleteDoc(doc(db, 'categorias', category.id || categoryDocumentId(authUser.uid, account.id, activePlanner, 'Tarefas', category.name))); setCurrentCategories(old => old.filter(c => c.name !== category.name)); if (configCategory === category.name) setConfigCategory(''); } catch (error) { showNotice(`Não foi possível excluir: ${error instanceof Error ? error.message : String(error)}`); } }}>⌫</button></div>)}{currentCategories.length === 0 && <p className="settings-empty">Nenhuma categoria cadastrada.</p>}</div>
+              <div className="settings-subcategories"><h3>{configCategory || 'Selecione uma categoria'}</h3><p>As subcategorias ajudam a detalhar melhor cada tarefa.</p>{currentCategories.find(c => c.name === configCategory)?.subcategories.map(sub => <div className="settings-sub-row" key={sub}><span>{sub}</span><div className="category-color-control" title="Escolher cor da subcategoria"><input aria-label={`Cor da subcategoria ${sub}`} type="color" value={getCategoryColor(activePlanner, 'Tarefas', configCategory, sub) || '#2875d7'} onChange={event => setCategoryColor(categoryColorKey(activePlanner, 'Tarefas', configCategory, sub), event.target.value)}/><button type="button" onClick={() => setCategoryColor(categoryColorKey(activePlanner, 'Tarefas', configCategory, sub), '')}>Padrão</button></div><button type="button" onClick={async () => { const category = currentCategories.find(c => c.name === configCategory); if (!category || !authUser || !account?.id) return; const next = category.subcategories.filter(x => x !== sub); try { await updateDoc(doc(db, 'categorias', category.id || categoryDocumentId(authUser.uid, account.id, activePlanner, 'Tarefas', configCategory)), { subcategorias: next, temSubcategorias: next.length > 0, updatedAt: new Date().toISOString() }); setCurrentCategories(old => old.map(c => c.name === configCategory ? { ...c, subcategories: next } : c)); } catch (error) { showNotice(`Não foi possível excluir: ${error instanceof Error ? error.message : String(error)}`); } }}>Excluir</button></div>)}{configCategory && <button className="secondary-action" type="button" onClick={() => { setCategoryNameDraft(''); setCategoryDialog('subcategory'); }}>＋ Adicionar subcategoria</button>}</div>
+            </div> : <div className="settings-category-list settings-date-category-list">{currentDateCategories.map(category => <div className="settings-category-row" key={category}><button type="button" onClick={() => setConfigCategory(category)}>{category}<small>Categoria de data importante</small></button><button type="button" aria-label={`Excluir ${category}`} onClick={async () => { if (!window.confirm(`Excluir a categoria "${category}"?`) || !authUser || !account?.id) return; try { await deleteDoc(doc(db, 'categorias', categoryDocumentId(authUser.uid, account.id, activePlanner, 'Datas importantes', category))); setCurrentDateCategories(old => old.filter(item => item !== category)); } catch (error) { showNotice(`Não foi possível excluir: ${error instanceof Error ? error.message : String(error)}`); } }}>⌫</button></div>)}{currentDateCategories.length === 0 && <p className="settings-empty">Nenhuma categoria cadastrada.</p>}</div>}
           </div>
         </section>}
 

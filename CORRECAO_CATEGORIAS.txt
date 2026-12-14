@@ -1,0 +1,23 @@
+CORREÇÃO DO PLANNER - CATEGORIAS
+
+A coleção categorias agora armazena um documento por categoria, com os campos:
+- id: igual ao ID do documento
+- nome: nome da categoria
+- cor: cor escolhida
+- tipo: Pessoal ou Profissional
+- categoriaTipo: Tarefas ou Datas importantes
+- temSubcategorias: true/false
+- subcategorias: lista de nomes
+- userId e accountId: propriedade e vínculo da conta
+
+As categorias antigas armazenadas em arrays no campo "items" são migradas
+automaticamente para documentos individuais quando o Planner as carrega.
+
+PUBLICAÇÃO:
+1. No Firebase Console, publique as regras de firestore.rules.
+2. Mantenha seu arquivo .env.local e as configurações do Firebase.
+3. Na pasta do projeto, execute: npm install
+4. Execute: npm run build
+5. Publique o projeto na Vercel.
+
+Não apague os documentos antigos manualmente. A migração usa os dados existentes.
