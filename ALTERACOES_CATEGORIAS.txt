@@ -1,0 +1,8 @@
+ALTERAÇÕES REALIZADAS
+
+- Removido o seletor de cor de cada subcategoria.
+- A cor pode ser escolhida e alterada somente na categoria principal de tarefas.
+- A cor da categoria principal é salva no Firestore e aplicada a todas as tarefas dessa categoria, independentemente da subcategoria.
+- As cores das etiquetas escolhem automaticamente texto branco ou escuro para manter o contraste, inclusive em tarefas concluídas e nos rótulos do calendário.
+
+As demais configurações e arquivos do projeto foram preservados. O arquivo .env.local foi mantido.
