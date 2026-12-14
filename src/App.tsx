@@ -416,7 +416,8 @@ export default function App() {
           const defaults = config.type === 'Tarefas'
             ? (config.planner === 'Profissional' ? defaultProfessionalCategories : ['Pessoal','Trabalho','Estudos','Saúde','Financeiro','Outro'].map(name => ({ name, subcategories: [] })))
             : (config.planner === 'Profissional' ? ['Reuniões', 'Eventos escolares', 'Prazos', 'Formações', 'Feriados', 'Outros'] : ['Aniversários', 'Família', 'Saúde', 'Comemorações', 'Compromissos', 'Outros']);
-          void setDoc(ref, { userId: authUser.uid, accountId: account.id, planner: config.planner, type: config.type, items: defaults, updatedAt: new Date().toISOString() });
+          void setDoc(ref, { userId: authUser.uid, accountId: account.id, planner: config.planner, type: config.type, items: defaults, updatedAt: new Date().toISOString() })
+            .catch(error => setFirebaseError(`Categorias: ${error instanceof Error ? error.message : String(error)}`));
         }
         loadedCount += 1;
         if (loadedCount === configs.length) setCategoriesLoaded(true);
@@ -429,7 +430,8 @@ export default function App() {
     if (!authUser || !account?.id || !firebaseReady || !categoriesLoaded) return;
     const save = (key: string, planner: PlannerType, type: 'Tarefas' | 'Datas importantes', items: unknown) => {
       const id = `${authUser.uid}_${account.id}_${key}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-      void setDoc(doc(db, 'categorias', id), { userId: authUser.uid, accountId: account.id, planner, type, items, updatedAt: new Date().toISOString() });
+      void setDoc(doc(db, 'categorias', id), { userId: authUser.uid, accountId: account.id, planner, type, items, updatedAt: new Date().toISOString() })
+        .catch(error => setFirebaseError(`Categorias: ${error instanceof Error ? error.message : String(error)}`));
     };
     save('profissional_tarefas', 'Profissional', 'Tarefas', professionalCategories);
     save('pessoal_tarefas', 'Pessoal', 'Tarefas', personalCategories);
@@ -944,27 +946,88 @@ export default function App() {
     setCalendarMonth(new Date(nextDate.getFullYear(), nextDate.getMonth(), 1));
   }
 
-  function saveCategoryDialog(event: FormEvent<HTMLFormElement>) {
+  async function saveCategoryDialog(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const name = categoryNameDraft.trim();
     if (!name) return;
-    if (categoryDialog === 'category') {
-      if (configCategoryType === 'Tarefas') {
-        if (currentCategories.some(item => item.name.toLowerCase() === name.toLowerCase())) { showNotice('Essa categoria já existe.'); return; }
-        setCurrentCategories(old => [...old, { name, subcategories: [] }]);
-        if (categoryColorDraft) setCategoryColor(categoryColorKey(activePlanner, 'Tarefas', name), categoryColorDraft);
-      } else {
-        if (currentDateCategories.some(item => item.toLowerCase() === name.toLowerCase())) { showNotice('Essa categoria já existe.'); return; }
-        setCurrentDateCategories(old => [...old, name]);
-        if (categoryColorDraft) setCategoryColor(categoryColorKey(activePlanner, 'Datas importantes', name), categoryColorDraft);
-      }
-      setConfigCategory(name);
-    } else if (categoryDialog === 'subcategory' && configCategory) {
-      setCurrentCategories(old => old.map(item => item.name === configCategory && !item.subcategories.some(sub => sub.toLowerCase() === name.toLowerCase()) ? { ...item, subcategories: [...item.subcategories, name] } : item));
+
+    // Não fecha o formulário nem altera a tela antes de confirmar a gravação.
+    if (!authUser || !account?.id || !firebaseReady || !categoriesLoaded) {
+      showNotice('Aguarde a conexão com o Firebase antes de salvar.');
+      return;
     }
-    setCategoryNameDraft('');
-    setCategoryColorDraft('');
-    setCategoryDialog(null);
+
+    const categoryKey =
+      activePlanner === 'Profissional'
+        ? (configCategoryType === 'Tarefas' ? 'profissional_tarefas' : 'profissional_datas')
+        : (configCategoryType === 'Tarefas' ? 'pessoal_tarefas' : 'pessoal_datas');
+    const categoryDocId = `${authUser.uid}_${account.id}_${categoryKey}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const categoryRef = doc(db, 'categorias', categoryDocId);
+
+    try {
+      if (categoryDialog === 'category') {
+        if (configCategoryType === 'Tarefas') {
+          if (currentCategories.some(item => item.name.toLowerCase() === name.toLowerCase())) {
+            showNotice('Essa categoria já existe.');
+            return;
+          }
+          const updated = [...currentCategories, { name, subcategories: [] }];
+          await setDoc(categoryRef, {
+            userId: authUser.uid,
+            accountId: account.id,
+            planner: activePlanner,
+            type: 'Tarefas',
+            items: updated,
+            updatedAt: new Date().toISOString()
+          }, { merge: true });
+          setCurrentCategories(updated);
+          if (categoryColorDraft) setCategoryColor(categoryColorKey(activePlanner, 'Tarefas', name), categoryColorDraft);
+        } else {
+          if (currentDateCategories.some(item => item.toLowerCase() === name.toLowerCase())) {
+            showNotice('Essa categoria já existe.');
+            return;
+          }
+          const updated = [...currentDateCategories, name];
+          await setDoc(categoryRef, {
+            userId: authUser.uid,
+            accountId: account.id,
+            planner: activePlanner,
+            type: 'Datas importantes',
+            items: updated,
+            updatedAt: new Date().toISOString()
+          }, { merge: true });
+          setCurrentDateCategories(updated);
+          if (categoryColorDraft) setCategoryColor(categoryColorKey(activePlanner, 'Datas importantes', name), categoryColorDraft);
+        }
+        setConfigCategory(name);
+      } else if (categoryDialog === 'subcategory' && configCategory) {
+        const updated = currentCategories.map(item =>
+          item.name === configCategory &&
+          !item.subcategories.some(sub => sub.toLowerCase() === name.toLowerCase())
+            ? { ...item, subcategories: [...item.subcategories, name] }
+            : item
+        );
+        await setDoc(categoryRef, {
+          userId: authUser.uid,
+          accountId: account.id,
+          planner: activePlanner,
+          type: 'Tarefas',
+          items: updated,
+          updatedAt: new Date().toISOString()
+        }, { merge: true });
+        setCurrentCategories(updated);
+      }
+
+      setFirebaseError('');
+      setCategoryNameDraft('');
+      setCategoryColorDraft('');
+      setCategoryDialog(null);
+      showNotice('Categoria salva com sucesso!');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setFirebaseError(`Não foi possível salvar a categoria: ${message}`);
+      showNotice('Não foi possível salvar. Verifique a conexão e as permissões do Firebase.');
+    }
   }
 
   if (authLoading) return <div className="auth-screen"><div className="auth-card"><img className="auth-brand-logo" src={plannerLogo} alt="Planner — Organize seu dia" /><h1>Planner</h1><p>Verificando sua sessão...</p><div className="auth-spinner"/></div></div>;
