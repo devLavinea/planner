@@ -1,5 +1,5 @@
 import plannerLogo from './assets/planner-logo.png';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { collection, doc, getDoc, getDocs, onSnapshot, query, where, setDoc, updateDoc, deleteDoc, writeBatch, deleteField } from 'firebase/firestore';
 import { onAuthStateChanged, signInWithPopup, signInWithEmailAndPassword, createUserWithEmailAndPassword, updateProfile, updatePassword, reauthenticateWithCredential, EmailAuthProvider, sendPasswordResetEmail, signOut, type User } from 'firebase/auth';
 import { auth, db, googleProvider, prepareLocalAuthPersistence } from './firebase';
@@ -81,6 +81,8 @@ export default function App() {
   const [categoryColors, setCategoryColors] = useState<Record<string, string>>(() => { try { return JSON.parse(localStorage.getItem('planner-category-colors-v1') || '{}'); } catch { return {}; } });
   const [taskCategorySelection, setTaskCategorySelection] = useState('Solicitação da gestão');
   const [modal, setModal] = useState<'task' | 'date' | 'delete-task' | null>(null);
+  const taskSavingRef = useRef(false);
+  const [taskSaving, setTaskSaving] = useState(false);
   const [deleteTaskTarget, setDeleteTaskTarget] = useState<Task | null>(null);
   const [removeTaskRepetition, setRemoveTaskRepetition] = useState(false);
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
@@ -621,12 +623,15 @@ export default function App() {
 
   async function addTask(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (taskSavingRef.current) return;
+    taskSavingRef.current = true;
+    setTaskSaving(true);
     const form = new FormData(event.currentTarget);
     const title = String(form.get('title') || '').trim();
     const start = String(form.get('date') || '');
     const end = String(form.get('until') || start);
     const time = String(form.get('time') || '');
-    if (!title || !start) return;
+    if (!title || !start) { taskSavingRef.current = false; setTaskSaving(false); return; }
     const base = {
       title,
       time,
@@ -662,17 +667,19 @@ export default function App() {
         setModal(null);
       } catch (error) {
         showNotice(`Não foi possível salvar: ${error instanceof Error ? error.message : 'falha no Firebase'}`);
-      }
+      } finally { taskSavingRef.current = false; setTaskSaving(false); }
       return;
     }
     const newTasks: Task[] = [];
     if (recurring) {
       if (end < start) {
         showNotice('A data final precisa ser igual ou posterior à data inicial.');
+        taskSavingRef.current = false; setTaskSaving(false);
         return;
       }
       if (repeatType === 'weekly' && repeatDays.length === 0) {
         showNotice('Selecione pelo menos um dia da semana para repetir a tarefa.');
+        taskSavingRef.current = false; setTaskSaving(false);
         return;
       }
       const cursor = new Date(`${start}T12:00:00`);
@@ -693,6 +700,7 @@ export default function App() {
     }
     if (newTasks.length === 0) {
       showNotice('Não há ocorrências dessa tarefa no período selecionado. Confira os dias da semana e as datas.');
+      taskSavingRef.current = false; setTaskSaving(false);
       return;
     }
     try {
@@ -701,10 +709,13 @@ export default function App() {
       })));
     } catch (error) {
       showNotice(`Erro ao salvar tarefa: ${error instanceof Error ? error.message : 'falha no Firebase'}`);
+      taskSavingRef.current = false; setTaskSaving(false);
       return;
     }
     setSelectedDate(start);
     setModal(null);
+    taskSavingRef.current = false; setTaskSaving(false);
+    setEditingTaskId(null);
     setRecurring(false);
     setRepeatDays([]);
     showNotice(recurring ? `Tarefa recorrente criada com ${newTasks.length} ocorrência(s).` : 'Tarefa adicionada com sucesso.');
@@ -1192,7 +1203,7 @@ export default function App() {
             {configCategoryType === 'Tarefas' ? <div className="settings-category-layout">
               <div className="settings-category-list">{currentCategories.map(category => <div className={`settings-category-row ${configCategory === category.name ? 'selected' : ''}`} key={category.name}><button type="button" onClick={() => setConfigCategory(category.name)}>{category.name}<small>{category.subcategories.length} subcategoria(s)</small></button><button type="button" aria-label={`Excluir ${category.name}`} onClick={async () => { if (!window.confirm(`Excluir a categoria "${category.name}"?`)) return; if (!authUser || !account?.id) return; try { await deleteDoc(doc(db, 'categorias', category.id || categoryDocumentId(authUser.uid, account.id, activePlanner, 'Tarefas', category.name))); setCurrentCategories(old => old.filter(c => c.name !== category.name)); if (configCategory === category.name) setConfigCategory(''); } catch (error) { showNotice(`Não foi possível excluir: ${error instanceof Error ? error.message : String(error)}`); } }}>⌫</button></div>)}{currentCategories.length === 0 && <p className="settings-empty">Nenhuma categoria cadastrada.</p>}</div>
               <div className="settings-subcategories"><h3>{configCategory || 'Selecione uma categoria'}</h3><p>As subcategorias ajudam a detalhar melhor cada tarefa.</p>{currentCategories.find(c => c.name === configCategory)?.subcategories.map(sub => <div className="settings-sub-row" key={sub}><span>{sub}</span><div className="category-color-control" title="Escolher cor da subcategoria"><input aria-label={`Cor da subcategoria ${sub}`} type="color" value={getCategoryColor(activePlanner, 'Tarefas', configCategory, sub) || '#2875d7'} onChange={event => setCategoryColor(categoryColorKey(activePlanner, 'Tarefas', configCategory, sub), event.target.value)}/><button type="button" onClick={() => setCategoryColor(categoryColorKey(activePlanner, 'Tarefas', configCategory, sub), '')}>Padrão</button></div><button type="button" onClick={async () => { const category = currentCategories.find(c => c.name === configCategory); if (!category || !authUser || !account?.id) return; const next = category.subcategories.filter(x => x !== sub); try { await updateDoc(doc(db, 'categorias', category.id || categoryDocumentId(authUser.uid, account.id, activePlanner, 'Tarefas', configCategory)), { subcategorias: next, temSubcategorias: next.length > 0, updatedAt: new Date().toISOString() }); setCurrentCategories(old => old.map(c => c.name === configCategory ? { ...c, subcategories: next } : c)); } catch (error) { showNotice(`Não foi possível excluir: ${error instanceof Error ? error.message : String(error)}`); } }}>Excluir</button></div>)}{configCategory && <button className="secondary-action" type="button" onClick={() => { setCategoryNameDraft(''); setCategoryDialog('subcategory'); }}>＋ Adicionar subcategoria</button>}</div>
-            </div> : <div className="settings-category-list settings-date-category-list">{currentDateCategories.map(category => <div className="settings-category-row" key={category}><button type="button" onClick={() => setConfigCategory(category)}>{category}<small>Categoria de data importante</small></button><button type="button" aria-label={`Excluir ${category}`} onClick={async () => { if (!window.confirm(`Excluir a categoria "${category}"?`) || !authUser || !account?.id) return; try { await deleteDoc(doc(db, 'categorias', categoryDocumentId(authUser.uid, account.id, activePlanner, 'Datas importantes', category))); setCurrentDateCategories(old => old.filter(item => item !== category)); } catch (error) { showNotice(`Não foi possível excluir: ${error instanceof Error ? error.message : String(error)}`); } }}>⌫</button></div>)}{currentDateCategories.length === 0 && <p className="settings-empty">Nenhuma categoria cadastrada.</p>}</div>}
+            </div> : <div className="settings-category-list settings-date-category-list">{currentDateCategories.map(category => <div className="settings-category-row" key={category}><button type="button" onClick={() => setConfigCategory(category)}>{category}<small>Categoria de data importante</small></button><div className="category-color-control" title="Editar cor da categoria"><input aria-label={`Cor da categoria ${category}`} type="color" value={getCategoryColor(activePlanner, 'Datas importantes', category) || '#ed941e'} onChange={event => setCategoryColor(categoryColorKey(activePlanner, 'Datas importantes', category), event.target.value)}/><button type="button" onClick={() => setCategoryColor(categoryColorKey(activePlanner, 'Datas importantes', category), '')}>Padrão</button></div><button type="button" aria-label={`Excluir ${category}`} onClick={async () => { if (!window.confirm(`Excluir a categoria "${category}"?`) || !authUser || !account?.id) return; try { await deleteDoc(doc(db, 'categorias', categoryDocumentId(authUser.uid, account.id, activePlanner, 'Datas importantes', category))); setCurrentDateCategories(old => old.filter(item => item !== category)); } catch (error) { showNotice(`Não foi possível excluir: ${error instanceof Error ? error.message : String(error)}`); } }}>⌫</button></div>)}{currentDateCategories.length === 0 && <p className="settings-empty">Nenhuma categoria cadastrada.</p>}</div>}
           </div>
         </section>}
 
@@ -1214,7 +1225,7 @@ export default function App() {
       <label>Anotações<textarea className="task-notes-input" name="note" defaultValue={editingTaskId ? tasks.find(task => task.id === editingTaskId)?.note : ''} placeholder="Detalhes adicionais (opcional)" rows={6}/></label>
       {!editingTaskId && <div className="recurrence-box"><label className="recurrence-toggle"><input type="checkbox" checked={recurring} onChange={event => { setRecurring(event.target.checked); setRepeatDays([]); }}/> <span><b>Repetir esta tarefa</b><small>Configurar uma tarefa recorrente semanalmente</small></span></label>
         {recurring && <div className="recurrence-options"><label>Frequência<select value={repeatType} onChange={event => setRepeatType(event.target.value as 'weekly' | 'monthly' | 'yearly')}><option value="weekly">Semanalmente</option><option value="monthly">Mensalmente</option><option value="yearly">Anualmente</option></select></label>{repeatType === 'weekly' && <><span className="field-caption">Repetir toda semana nos dias:</span><div className="weekday-picker">{weekdays.map((day, index) => <button type="button" key={day} className={repeatDays.includes(index) ? 'day-selected' : ''} onClick={() => toggleRepeatDay(index)}>{day}</button>)}</div></>}{repeatType === 'monthly' && <small className="recurrence-hint">A tarefa será repetida todo dia {Number(taskStartDate.slice(8, 10))} de cada mês.</small>}{repeatType === 'yearly' && <small className="recurrence-hint">A tarefa será repetida todo dia {Number(taskStartDate.slice(8, 10))} de {new Date(`${taskStartDate}T12:00:00`).toLocaleDateString('pt-BR', { month: 'long' })}, todos os anos.</small>}<label>Repetir até<input name="until" type="date" min={taskStartDate} value={repeatUntil} onChange={event => setRepeatUntil(event.target.value)}/></label><small className="recurrence-hint">{repeatType === 'weekly' ? 'Serão criadas tarefas nos dias da semana selecionados.' : repeatType === 'monthly' ? 'Serão criadas tarefas no mesmo dia de cada mês, até a data final.' : 'Serão criadas tarefas na mesma data, todos os anos, até a data final.'}</small></div>}
-      </div>}<div className="modal-actions"><button type="button" className="cancel-button" onClick={() => { setModal(null); setEditingTaskId(null); }}>Cancelar</button><button className="primary-button" type="submit">{editingTaskId ? 'Salvar alterações' : 'Salvar tarefa'}</button></div></form></div>}
+      </div>}<div className="modal-actions"><button type="button" className="cancel-button" onClick={() => { setModal(null); setEditingTaskId(null); }}>Cancelar</button><button className="primary-button" type="submit" disabled={taskSaving}>{taskSaving ? 'Salvando...' : editingTaskId ? 'Salvar alterações' : 'Salvar tarefa'}</button></div></form></div>}
 
     {modal === 'delete-task' && deleteTaskTarget && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) { setModal(null); setDeleteTaskTarget(null); } }}><div className="task-modal delete-confirm-modal"><div className="modal-top"><div><span className="eyebrow">EXCLUIR TAREFA</span><h2>Como deseja excluir?</h2></div><button type="button" className="close-modal" onClick={() => { setModal(null); setDeleteTaskTarget(null); }}>×</button></div><p>O que deseja fazer com <b>“{deleteTaskTarget.title}”</b>?</p><div className="delete-choice-list"><button type="button" className="delete-choice" onClick={() => confirmDeleteTask(false)}><b>Excluir somente esta tarefa</b><small>As outras ocorrências da repetição serão mantidas.</small></button>{deleteTaskTarget.seriesId && <button type="button" className="delete-choice delete-choice-danger" onClick={() => confirmDeleteTask(true)}><b>Excluir todas as repetições</b><small>Apaga esta tarefa e todas as outras ocorrências da sequência.</small></button>}</div><div className="modal-actions"><button type="button" className="cancel-button" onClick={() => { setModal(null); setDeleteTaskTarget(null); }}>Cancelar</button></div></div></div>}
 
